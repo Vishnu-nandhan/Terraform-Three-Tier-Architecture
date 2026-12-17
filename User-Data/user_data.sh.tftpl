@@ -1,0 +1,231 @@
+#!/bin/bash
+# Ubuntu user-data, rendered by templatefile().
+# Template variables: db_endpoint, db_secret_arn, db_name, aws_region
+# To use a bash variable in braces form, double the dollar sign (dollar, dollar, open brace).
+set -euxo pipefail
+export DEBIAN_FRONTEND=noninteractive
+
+apt-get update -y
+apt-get install -y nginx python3 python3-venv python3-pip
+
+APP=/opt/bloodapp
+mkdir -p $APP/static
+python3 -m venv $APP/venv
+$APP/venv/bin/pip install --no-cache-dir flask gunicorn pymysql cryptography boto3
+
+# ---- Config (no password here: it is read from Secrets Manager at runtime) ----
+cat > /etc/bloodapp.env <<'ENVEOF'
+DB_ENDPOINT=${db_endpoint}
+DB_NAME=${db_name}
+DB_SECRET_ARN=${db_secret_arn}
+AWS_DEFAULT_REGION=${aws_region}
+ENVEOF
+chgrp www-data /etc/bloodapp.env
+chmod 640 /etc/bloodapp.env
+
+# ---- Database helper: credentials, connection, create DB + table ----
+cat > $APP/db.py <<'PYEOF'
+import json, os, re
+import boto3, pymysql
+
+HOST, _, _port = os.environ["DB_ENDPOINT"].partition(":")
+PORT = int(_port or 3306)
+DB_NAME = os.environ["DB_NAME"]
+if not re.fullmatch(r"[A-Za-z0-9_]{1,64}", DB_NAME):
+    raise SystemExit("Invalid DB_NAME")
+
+_creds = None
+
+def creds(refresh=False):
+    global _creds
+    if _creds is None or refresh:
+        sm = boto3.client("secretsmanager")
+        _creds = json.loads(sm.get_secret_value(SecretId=os.environ["DB_SECRET_ARN"])["SecretString"])
+    return _creds
+
+def connect(use_db=True):
+    # Retry once with fresh credentials in case the managed password was rotated.
+    for refresh in (False, True):
+        c = creds(refresh)
+        try:
+            return pymysql.connect(host=HOST, port=PORT, user=c["username"], password=c["password"],
+                                   database=DB_NAME if use_db else None,
+                                   connect_timeout=5, autocommit=True)
+        except pymysql.err.OperationalError as e:
+            if refresh or e.args[0] != 1045:
+                raise
+
+def init():
+    conn = connect(use_db=False)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(f"CREATE DATABASE IF NOT EXISTS `{DB_NAME}`")
+            cur.execute(f"USE `{DB_NAME}`")
+            cur.execute("""CREATE TABLE IF NOT EXISTS registrations (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                name VARCHAR(100) NOT NULL,
+                blood_group VARCHAR(3) NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)""")
+    finally:
+        conn.close()
+PYEOF
+
+cat > $APP/init_db.py <<'PYEOF'
+import db
+db.init()
+print("Database and table are ready")
+PYEOF
+
+# ---- Backend (Flask) ----
+cat > $APP/app.py <<'PYEOF'
+import os, re
+from flask import Flask, jsonify, request, send_from_directory
+import db
+
+app = Flask(__name__, static_folder=None)
+BLOOD_GROUP = re.compile(r"[A-Za-z]{1,2}[+-]")   # 1-2 letters, then + or -
+_ready = False
+
+@app.get("/")
+def index():
+    return send_from_directory(os.path.join(app.root_path, "static"), "index.html")
+
+@app.get("/health")
+def health():
+    return "ok"
+
+@app.post("/api/register")
+def register():
+    global _ready
+    data = request.get_json(silent=True) or {}
+    name = str(data.get("name", "")).strip()
+    group = str(data.get("blood_group", "")).strip().upper()
+    if not 1 <= len(name) <= 100:
+        return jsonify(error="Name must be 1 to 100 characters."), 400
+    if not BLOOD_GROUP.fullmatch(group):
+        return jsonify(error="Blood group must be 1-2 letters followed by + or - (e.g. A+, AB-)."), 400
+    try:
+        if not _ready:
+            db.init()
+            _ready = True
+        conn = db.connect()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("INSERT INTO registrations (name, blood_group) VALUES (%s, %s)", (name, group))
+        finally:
+            conn.close()
+    except Exception:
+        app.logger.exception("Could not save registration")
+        return jsonify(error="Could not save right now. Please try again."), 500
+    return jsonify(message="Saved. Thank you, " + name + "!"), 201
+PYEOF
+
+# ---- Frontend ----
+cat > $APP/static/index.html <<'HTMLEOF'
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Blood group registration</title>
+<style>
+  body{font-family:system-ui,sans-serif;background:#f4f6f8;margin:0;min-height:100vh;display:grid;place-items:center;color:#1d2733}
+  form{background:#fff;padding:2rem;border-radius:12px;width:min(92vw,22rem);box-shadow:0 4px 20px rgba(0,0,0,.08)}
+  h1{font-size:1.3rem;margin:0 0 1rem}
+  label{display:block;font-weight:600;margin:1rem 0 .3rem}
+  input{width:100%;padding:.65rem;border:1px solid #b8c2cc;border-radius:8px;font:inherit;box-sizing:border-box}
+  input:focus{outline:2px solid #c62839;border-color:transparent}
+  small{color:#5c6b7a}
+  button{margin-top:1.4rem;width:100%;padding:.75rem;border:0;border-radius:8px;background:#c62839;color:#fff;font:inherit;font-weight:600;cursor:pointer}
+  button:disabled{opacity:.6}
+  #msg{min-height:1.4em;margin:1rem 0 0;font-weight:600}
+  .ok{color:#1b7f3b}.err{color:#c62839}
+</style>
+</head>
+<body>
+<form id="f">
+  <h1>Blood group registration</h1>
+  <label for="name">Name</label>
+  <input id="name" maxlength="100" required autocomplete="name">
+  <label for="bg">Blood group</label>
+  <input id="bg" maxlength="3" required pattern="[A-Za-z]{1,2}[+\-]" placeholder="e.g. O+ or AB-" autocomplete="off">
+  <small>1-2 letters followed by + or -</small>
+  <button id="btn" type="submit">Save</button>
+  <p id="msg" role="status" aria-live="polite"></p>
+</form>
+<script>
+var f = document.getElementById('f'), nameEl = document.getElementById('name'),
+    bg = document.getElementById('bg'), btn = document.getElementById('btn'), msg = document.getElementById('msg');
+
+function show(text, ok) { msg.textContent = text; msg.className = ok ? 'ok' : 'err'; }
+
+bg.addEventListener('input', function () {
+  bg.value = bg.value.toUpperCase().replace(/[^A-Z+-]/g, '').slice(0, 3);
+});
+
+f.addEventListener('submit', function (e) {
+  e.preventDefault();
+  var name = nameEl.value.trim(), group = bg.value;
+  if (!/^[A-Za-z]{1,2}[+-]$/.test(group)) { show('Enter 1-2 letters followed by + or - (e.g. A+, AB-).', false); return; }
+  btn.disabled = true;
+  fetch('/api/register', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: name, blood_group: group })
+  })
+  .then(function (r) { return r.json().then(function (d) { return { ok: r.ok, d: d }; }); })
+  .then(function (res) { show(res.ok ? res.d.message : res.d.error, res.ok); if (res.ok) f.reset(); })
+  .catch(function () { show('Network error. Please try again.', false); })
+  .then(function () { btn.disabled = false; });
+});
+</script>
+</body>
+</html>
+HTMLEOF
+
+# ---- Create the database and table (retry until RDS accepts connections) ----
+cd $APP
+set -a; source /etc/bloodapp.env; set +a
+for i in $(seq 1 30); do
+  if $APP/venv/bin/python init_db.py; then break; fi
+  echo "Database not ready (attempt $i), retrying in 10s"
+  sleep 10
+done
+
+# ---- Run the app with gunicorn, behind nginx on port 80 ----
+cat > /etc/systemd/system/bloodapp.service <<'UNITEOF'
+[Unit]
+Description=Blood group app
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=www-data
+WorkingDirectory=/opt/bloodapp
+EnvironmentFile=/etc/bloodapp.env
+ExecStart=/opt/bloodapp/venv/bin/gunicorn -w 2 -b 127.0.0.1:5000 app:app
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
+UNITEOF
+
+cat > /etc/nginx/sites-available/default <<'NGXEOF'
+server {
+    listen 80 default_server;
+    server_name _;
+    client_max_body_size 10k;
+    location / {
+        proxy_pass http://127.0.0.1:5000;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    }
+}
+NGXEOF
+
+systemctl daemon-reload
+systemctl enable --now bloodapp
+systemctl enable nginx
+nginx -t
+systemctl restart nginx
