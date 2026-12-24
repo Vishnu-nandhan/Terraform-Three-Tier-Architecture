@@ -14,7 +14,7 @@ resource "aws_subnet" "Public_Subnet" {
   availability_zone = element(var.availability_zones, count.index)
   map_public_ip_on_launch = true
   tags = {
-    Name = "public-subnet-${count.index + 1}"
+    Name = "${var.environment}-public-subnet-${count.index + 1}"
   }
 
   depends_on = [ aws_vpc.ThreeTierVPC ]
@@ -27,9 +27,8 @@ resource "aws_subnet" "Private_Subnet" {
   availability_zone = element(var.availability_zones, count.index)
   map_public_ip_on_launch = false
   tags = {
-    Name = "private-subnet-${count.index + 1}"
+    Name = "${var.environment}-private-subnet-${count.index + 1}"
   }
-
   depends_on = [ aws_vpc.ThreeTierVPC ]
 }
 
@@ -40,7 +39,7 @@ resource "aws_subnet" "Isolated_Subnet" {
   availability_zone = element(var.availability_zones, count.index)
   map_public_ip_on_launch = false
   tags = {
-    Name = "db-subnet-${count.index + 1}"
+    Name = "${var.environment}-db-subnet-${count.index + 1}"
   }
 
   depends_on = [ aws_vpc.ThreeTierVPC ]
@@ -52,14 +51,14 @@ resource "aws_internet_gateway" "InternetGW" {
   vpc_id = aws_vpc.ThreeTierVPC.id
   count = local.igw_count
   tags = {
-    Name = "InternetGW-${count.index + 1}"
+    Name = "${var.environment}-InternetGW-${count.index + 1}"
   }
 }
 
 resource "aws_route_table" "InternetGW-RT" {
   vpc_id = aws_vpc.ThreeTierVPC.id
   tags = {
-    Name = "InternetGW-RT01"
+    Name = "${var.environment}-InternetGW-RT01"
   }
 }
 
@@ -88,7 +87,7 @@ resource "aws_nat_gateway" "NATGWs" {
   count = local.nat_count
   subnet_id = aws_subnet.Public_Subnet[count.index].id
   tags = {
-    Name = "NatGW-${count.index + 1}"
+    Name = "${var.environment}-NatGW-${count.index + 1}"
   }
 
   depends_on = [aws_internet_gateway.InternetGW]
@@ -98,7 +97,7 @@ resource "aws_route_table" "NATGW-RT" {
   count = length(aws_nat_gateway.NATGWs)
   vpc_id = aws_vpc.ThreeTierVPC.id
   tags = {
-    Name = "NATGW-RT-${count.index + 1}"
+    Name = "${var.environment}-NATGW-RT-${count.index + 1}"
   }
 }
 
@@ -121,7 +120,7 @@ resource "aws_route_table_association" "PrivateSubnetAssociate" {
 resource "aws_route_table" "IsolatedDB-RT" {
   vpc_id = aws_vpc.ThreeTierVPC.id
   tags = {
-    Name = "IsolatedDB-RT"
+    Name = "${var.environment}-IsolatedDB-RT"
   }
 }
 
@@ -135,7 +134,7 @@ resource "aws_route_table_association" "IsolatedSubnetAssociate" {
 
 module "alb-sg" {
   source = "./module/security_group"
-  sg_name = "ALB-SecurityGroup"
+  sg_name = "${var.environment}-ALB-SecurityGroup"
   sg-description = "A Security Group created for ALB"
   vpc_id = aws_vpc.ThreeTierVPC.id
 
@@ -167,7 +166,7 @@ module "alb-sg" {
 
 module "app-sg" {
   source = "./module/security_group"
-  sg_name = "Application-SecurityGroup"
+  sg_name = "${var.environment}-Application-SecurityGroup"
   sg-description = "The SG Group created for the application deployed in Application layer"
   vpc_id = aws_vpc.ThreeTierVPC.id
 
@@ -206,7 +205,7 @@ module "app-sg" {
 
 module "db-sg" {
   source = "./module/security_group"
-  sg_name = "Database-SecurityGroup"
+  sg_name = "${var.environment}-Database-SecurityGroup"
   sg-description = "The SG Group created for the RDS deployed in Database tier"
   vpc_id = aws_vpc.ThreeTierVPC.id
 
@@ -225,12 +224,12 @@ module "db-sg" {
 module "DB" {
   source = "./module/Database"
   subnet-group = {
-    name = "db-subnets"
+    name = "${var.environment}-db-subnets"
     subnet_ids = aws_subnet.Isolated_Subnet[*].id
   }
 
   database = {
-    identifier = "threetierdb"
+    identifier = "${var.environment}-threetierdb"
     engine = "mysql"
     instance_class = "db.t3.small"
 
@@ -255,7 +254,7 @@ module "ApplicationLB" {
   vpc_id = aws_vpc.ThreeTierVPC.id
   lb-details = {
       load_balancer_type = "application"
-      name = "Application-LoadBalancer"
+      name = "${var.environment}-Application-LB"
       internal = false
       ip_address_type = "ipv4"
 
@@ -293,7 +292,7 @@ module "ApplicationLB" {
 
   target-group = {
       target_type = "instance"
-      name = "ALB-TargetGroup-Instance01"
+      name = "${var.environment}-ALB-TG"
       port = 80
       ip_address_type = "ipv4"
       vpc_id = aws_vpc.ThreeTierVPC.id
@@ -315,7 +314,7 @@ module "ApplicationLB" {
 ## Creating an IAM for SSM and connecting with DB
 
 resource "aws_iam_role" "ec2_instances" {
-  name = "ssm_and_db_connect"
+  name = "${var.environment}-ssm-and-db-connect"
 
   assume_role_policy = jsonencode(
     {
@@ -361,7 +360,7 @@ resource "aws_iam_role_policy" "RDS-Secret" {
 }  
 
 resource "aws_iam_instance_profile" "EC2InstanceProfile" {
-  name = "ec2-instance-profile"
+  name = "${var.environment}-ec2-instance-profile"
   role = aws_iam_role.ec2_instances.id
 }
 
@@ -375,9 +374,11 @@ module "app-ec2" {
   iam_instance_profile = aws_iam_instance_profile.EC2InstanceProfile.name
   private-subnet-ids = aws_subnet.Private_Subnet[*].id
   ec2-instance = {
-    instance_count = 4
+    instance_count = var.ec2_instance_count
+    # instance_count = 4 
     ami = var.ami-id
-    instance_type = "t3.micro"
+    instance_type = var.ec2_instance_type
+    # instance_type = "t3.micro"
     vpc_security_group_ids = module.app-sg.sg_id
     user_data = templatefile("./User-Data/user_data.sh.tftpl", 
     {
@@ -440,6 +441,6 @@ resource "aws_acm_certificate_validation" "validating" { ## The wait to get a FQ
 
 module "WAF-Setup" {
   source = "./module/waf"
-  waf_name = "my-three-tier-waf"
+  waf_name = "${var.environment}-three-tier-waf"
   resource-arn = module.ApplicationLB.load-balancer-arn
 }
