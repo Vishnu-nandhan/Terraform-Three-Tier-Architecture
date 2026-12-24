@@ -3,7 +3,7 @@ resource "aws_vpc" "ThreeTierVPC" {
     enable_dns_support = true
     enable_dns_hostnames = true
     tags = {
-      Name = var.VPC_Name
+      Name = join("_", [var.environment, var.VPC_Name])
     }
 }
 
@@ -133,7 +133,7 @@ resource "aws_route_table_association" "IsolatedSubnetAssociate" {
 ############# Created SG and rules using a self-build module called security-group #############
 
 module "alb-sg" {
-  source = "./module/security_group"
+  source = "./modules/security_group"
   sg_name = "${var.environment}-ALB-SecurityGroup"
   sg-description = "A Security Group created for ALB"
   vpc_id = aws_vpc.ThreeTierVPC.id
@@ -165,7 +165,7 @@ module "alb-sg" {
 }
 
 module "app-sg" {
-  source = "./module/security_group"
+  source = "./modules/security_group"
   sg_name = "${var.environment}-Application-SecurityGroup"
   sg-description = "The SG Group created for the application deployed in Application layer"
   vpc_id = aws_vpc.ThreeTierVPC.id
@@ -204,7 +204,7 @@ module "app-sg" {
 }
 
 module "db-sg" {
-  source = "./module/security_group"
+  source = "./modules/security_group"
   sg_name = "${var.environment}-Database-SecurityGroup"
   sg-description = "The SG Group created for the RDS deployed in Database tier"
   vpc_id = aws_vpc.ThreeTierVPC.id
@@ -222,7 +222,7 @@ module "db-sg" {
 ########## Created a DB Instance ################
 
 module "DB" {
-  source = "./module/Database"
+  source = "./modules/database"
   subnet-group = {
     name = "${var.environment}-db-subnets"
     subnet_ids = aws_subnet.Isolated_Subnet[*].id
@@ -231,7 +231,7 @@ module "DB" {
   database = {
     identifier = "${var.environment}-threetierdb"
     engine = "mysql"
-    instance_class = "db.t3.small"
+    instance_class = var.db_instance_class
 
     skip_final_snapshot = true
     network_type = "IPV4"
@@ -250,7 +250,7 @@ module "DB" {
 ## Creating the ALB and Target Groups
 
 module "ApplicationLB" {
-  source = "./module/LoadBalancer"
+  source = "./modules/loadbalancer"
   vpc_id = aws_vpc.ThreeTierVPC.id
   lb-details = {
       load_balancer_type = "application"
@@ -369,7 +369,7 @@ resource "aws_iam_instance_profile" "EC2InstanceProfile" {
 data "aws_region" "current" {}
 
 module "app-ec2" {
-  source = "./module/ec2"
+  source = "./modules/ec2"
   vpc_sg = module.app-sg.sg_id
   iam_instance_profile = aws_iam_instance_profile.EC2InstanceProfile.name
   private-subnet-ids = aws_subnet.Private_Subnet[*].id
@@ -380,7 +380,7 @@ module "app-ec2" {
     instance_type = var.ec2_instance_type
     # instance_type = "t3.micro"
     vpc_security_group_ids = module.app-sg.sg_id
-    user_data = templatefile("./User-Data/user_data.sh.tftpl", 
+    user_data = templatefile("./user-data/user_data.sh.tftpl", 
     {
         db_endpoint   = module.DB.db-endpoint
         db_secret_arn = module.DB.db-secret-arn
@@ -440,7 +440,7 @@ resource "aws_acm_certificate_validation" "validating" { ## The wait to get a FQ
 }
 
 module "WAF-Setup" {
-  source = "./module/waf"
+  source = "./modules/waf"
   waf_name = "${var.environment}-three-tier-waf"
   resource-arn = module.ApplicationLB.load-balancer-arn
 }
