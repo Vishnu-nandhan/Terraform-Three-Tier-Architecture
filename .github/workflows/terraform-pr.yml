@@ -7,6 +7,7 @@ on:
       - '*.tf'
       - 'environments/**'
       - 'modules/**'
+      - '/.github/workflows/terraform-pr.yml'
 
 permissions:
   id-token: write
