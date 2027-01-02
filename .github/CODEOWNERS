@@ -1,0 +1,3 @@
+/.github/CODEOWNERS     @Vishnu-Nandhan
+/environments/pre-prod/ @Vishnu-Nandhan
+/environments/prod/     @Vishnu-Nandhan
