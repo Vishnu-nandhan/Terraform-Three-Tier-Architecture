@@ -42,8 +42,12 @@ variable "ami-id" {
   default = "ami-02254f23edf01d2b6"
 }
 
+variable "domain" {
+  description = "The name of the domain in hosted zone"
+}
+
 variable "website" {
-  description = "The name of the website"
+  description = "The name of the actual domain"
 }
 
 variable "environment" {
