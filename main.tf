@@ -396,7 +396,7 @@ module "app-ec2" {
 ## Setting up the DNS (Since I bought a domain and already pre-set the hosted zone, using the data resource)
 
 data "aws_route53_zone" "Website" {
-  name = var.website
+  name = var.domain
   private_zone = false
 }
 
